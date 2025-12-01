@@ -1,0 +1,2530 @@
+import sys
+import os
+import serial
+import serial.tools.list_ports
+import time
+import struct
+import numpy as np
+import csv
+from datetime import datetime
+from PyQt5 import QtWidgets, QtCore, QtGui
+from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+                             QTabWidget, QLabel, QPushButton, QComboBox, QMessageBox,
+                             QGroupBox, QTextEdit, QStatusBar, QFrame, QGridLayout,
+                             QTableWidget, QTableWidgetItem, QLineEdit, QCheckBox,
+                             QProgressBar, QSplitter, QScrollArea, QFileDialog)
+from PyQt5.QtCore import QTimer, QThread, pyqtSignal, Qt, QTime
+from PyQt5.QtGui import QFont, QPalette, QColor, QPixmap
+import pyqtgraph as pg
+from pymodbus.client.sync import ModbusSerialClient as ModbusClient
+
+
+# ============================ 公共工具函数 ============================
+def calculate_crc16(data):
+    """CRC16计算函数 (Modbus协议)"""
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            if crc & 0x0001:
+                crc = (crc >> 1) ^ 0xA001
+            else:
+                crc = crc >> 1
+    return crc.to_bytes(2, 'little')
+
+
+def crc_modbus(frame):
+    """MODBUS CRC16计算函数"""
+    crc = 0xFFFF
+    for byte in frame:
+        crc ^= byte
+        for _ in range(8):
+            if crc & 0x0001:
+                crc >>= 1
+                crc ^= 0xA001
+            else:
+                crc >>= 1
+    return [crc & 0xFF, (crc >> 8) & 0xFF]
+
+
+def convert_and_reorder_to_float(data_bytes):
+    """数据解析函数 - 将字节数据转换为浮点数"""
+    if len(data_bytes) < 7:
+        raise ValueError("输入数组长度不足以提取所需的4个字节")
+    bytes_to_extract = data_bytes[3:7]
+    reversed_bytes = bytes([bytes_to_extract[2], bytes_to_extract[3],
+                            bytes_to_extract[0], bytes_to_extract[1]])
+    float_value = struct.unpack('>f', reversed_bytes)[0]
+    return float_value
+
+
+def convert_4_20ma_to_value(adc_value, min_range=0, max_range=0.377):
+    """将4-20mA模拟量转换为实际测量值"""
+    if adc_value < 6553:
+        return -1
+    current_ma = 4 + (adc_value / 65535.0) * 16
+    measurement = min_range + (current_ma - 4) * (max_range - min_range) / 16.0
+    return round(measurement, 3)
+
+
+# ============================ 自动控制线程 ============================
+class AutoControlThread(QThread):
+    status_update = pyqtSignal(str)
+    valve_control_needed = pyqtSignal(int, bool)  # 阀门编号, 状态
+    pump_control_needed = pyqtSignal(str, bool, float)  # 泵名称, 启停状态, 转速
+    water_quality_needed = pyqtSignal(bool)  # 水质监测启停
+    feed_valve_needed = pyqtSignal(bool)  # 进料阀控制
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.running = False
+        self.current_state = "stopped"  # stopped, phase1, phase2
+        self.phase_start_time = None
+        self.phase_duration = 30 * 60 * 1000  # 30分钟，单位毫秒
+
+    def run(self):
+        self.running = True
+        self.current_state = "phase1"
+        self.phase_start_time = QTime.currentTime()
+
+        # 启动自动浓缩流程
+        self.start_auto_concentration()
+
+        # 主循环
+        while self.running:
+            if self.current_state == "phase1":
+                # 检查是否到达30分钟
+                if self.phase_start_time.msecsTo(QTime.currentTime()) >= self.phase_duration:
+                    self.switch_to_phase2()
+            elif self.current_state == "phase2":
+                # 检查是否到达30分钟
+                if self.phase_start_time.msecsTo(QTime.currentTime()) >= self.phase_duration:
+                    self.switch_to_phase1()
+
+            self.msleep(1000)  # 每秒检查一次
+
+    def start_auto_concentration(self):
+        """启动自动浓缩流程"""
+        self.status_update.emit("开始自动浓缩流程...")
+
+        # 设置进料泵转速为400并启动
+        self.pump_control_needed.emit("进料泵", True, 400)
+
+        # 设置分析泵转速为75并启动
+        self.pump_control_needed.emit("分析泵", True, 75)
+
+        # 打开阀门7
+        self.valve_control_needed.emit(7, True)
+
+        # 打开进料阀
+        self.feed_valve_needed.emit(True)
+
+        # 启动水质监测
+        self.water_quality_needed.emit(True)
+
+        # 初始阀门状态：关闭阀门2、3、5，打开阀门1、4、6
+        self.valve_control_needed.emit(2, False)
+        self.valve_control_needed.emit(3, False)
+        self.valve_control_needed.emit(5, False)
+        self.valve_control_needed.emit(1, True)
+        self.valve_control_needed.emit(4, True)
+        self.valve_control_needed.emit(6, True)
+
+        self.current_state = "phase1"
+        self.phase_start_time = QTime.currentTime()
+        self.status_update.emit(f"阶段1开始: 阀门1、4、6打开，阀门2、3、5关闭，持续30分钟")
+
+    def switch_to_phase2(self):
+        """切换到阶段2"""
+        self.status_update.emit("切换到阶段2...")
+
+        # 关闭阀门1、4、6，打开阀门2、3、5
+        self.valve_control_needed.emit(1, False)
+        self.valve_control_needed.emit(4, False)
+        self.valve_control_needed.emit(6, False)
+        self.valve_control_needed.emit(2, True)
+        self.valve_control_needed.emit(3, True)
+        self.valve_control_needed.emit(5, True)
+
+        self.current_state = "phase2"
+        self.phase_start_time = QTime.currentTime()
+        self.status_update.emit(f"阶段2开始: 阀门2、3、5打开，阀门1、4、6关闭，持续30分钟")
+
+    def switch_to_phase1(self):
+        """切换回阶段1"""
+        self.status_update.emit("切换回阶段1...")
+
+        # 关闭阀门2、3、5，打开阀门1、4、6
+        self.valve_control_needed.emit(2, False)
+        self.valve_control_needed.emit(3, False)
+        self.valve_control_needed.emit(5, False)
+        self.valve_control_needed.emit(1, True)
+        self.valve_control_needed.emit(4, True)
+        self.valve_control_needed.emit(6, True)
+
+        self.current_state = "phase1"
+        self.phase_start_time = QTime.currentTime()
+        self.status_update.emit(f"阶段1开始: 阀门1、4、6打开，阀门2、3、5关闭，持续30分钟")
+
+    def stop_auto_control(self):
+        """停止自动控制"""
+        self.running = False
+        self.current_state = "stopped"
+
+        # 停止所有泵
+        self.pump_control_needed.emit("进料泵", False, 0)
+        self.pump_control_needed.emit("分析泵", False, 0)
+        self.pump_control_needed.emit("出料泵", False, 0)
+
+        # 停止水质监测
+        self.water_quality_needed.emit(False)
+
+        # 关闭所有阀门
+        for valve in range(8):
+            self.valve_control_needed.emit(valve, False)
+
+        # 关闭进料阀
+        self.feed_valve_needed.emit(False)
+
+        self.status_update.emit("自动控制已停止，所有设备已关闭")
+
+
+# ============================ 启动界面 ============================
+class SplashScreen(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("连续浓缩装置控制软件 V1.0")
+        self.setGeometry(100, 100, 800, 600)
+        self.setWindowFlags(Qt.FramelessWindowHint)
+
+        # 设置背景图片
+        self.background_image = QPixmap("F:\\python_study\\python_data\\pythonProject2\\浙江大学.jpg")
+
+        # 创建中央部件
+        central_widget = QWidget()
+        self.setCentralWidget(central_widget)
+
+        # 主布局
+        main_layout = QVBoxLayout(central_widget)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+
+        # 创建背景标签
+        self.background_label = QLabel()
+        self.background_label.setAlignment(Qt.AlignCenter)
+
+        # 设置背景图片
+        self.update_background()
+
+        # 创建内容布局（直接放在背景上，无白框）
+        content_layout = QVBoxLayout()
+        content_layout.setContentsMargins(40, 40, 40, 40)
+        content_layout.setSpacing(20)
+
+        # 添加顶部装饰
+        top_decoration = QLabel("✦")
+        top_decoration.setAlignment(Qt.AlignCenter)
+        top_decoration.setFont(QFont("Arial", 24))
+        top_decoration.setStyleSheet("color: rgba(26, 35, 126, 0.5);")
+        content_layout.addWidget(top_decoration)
+
+        content_layout.addStretch(2)
+
+        # 主标题 - 使用深蓝色文字
+        title_label = QLabel("连续浓缩装置控制软件")
+        title_label.setAlignment(Qt.AlignCenter)
+        title_label.setFont(QFont("Microsoft YaHei", 32, QFont.Bold))
+        title_label.setStyleSheet("""
+            QLabel {
+                color: #1a237e;
+                background: transparent;
+                padding: 10px;
+                text-shadow: 2px 2px 4px rgba(255, 255, 255, 0.8);
+            }
+        """)
+        content_layout.addWidget(title_label)
+
+        # 副标题
+        subtitle_label = QLabel("智能化实验室设备控制系统")
+        subtitle_label.setAlignment(Qt.AlignCenter)
+        subtitle_label.setFont(QFont("Microsoft YaHei", 16))
+        subtitle_label.setStyleSheet("""
+            QLabel {
+                color: #283593;
+                text-shadow: 1px 1px 3px rgba(255, 255, 255, 0.8);
+            }
+        """)
+        content_layout.addWidget(subtitle_label)
+
+        content_layout.addStretch(1)
+
+        # 版本信息
+        version_label = QLabel("Version 1.0")
+        version_label.setAlignment(Qt.AlignCenter)
+        version_label.setFont(QFont("Microsoft YaHei", 14))
+        version_label.setStyleSheet("""
+            QLabel {
+                color: #303f9f;
+                text-shadow: 1px 1px 2px rgba(255, 255, 255, 0.8);
+            }
+        """)
+        content_layout.addWidget(version_label)
+
+        # 单位信息
+        unit_label = QLabel("浙江大学药物信息研究所")
+        unit_label.setAlignment(Qt.AlignCenter)
+        unit_label.setFont(QFont("Microsoft YaHei", 16, QFont.Bold))
+        unit_label.setStyleSheet("""
+            QLabel {
+                color: #1a237e;
+                background: rgba(255, 255, 255, 0.7);
+                padding: 8px 20px;
+                border-radius: 20px;
+                border: 2px solid #1a237e;
+                text-shadow: 1px 1px 2px rgba(255, 255, 255, 0.8);
+            }
+        """)
+        content_layout.addWidget(unit_label)
+
+        content_layout.addStretch(2)
+
+        # 加载区域
+        loading_group = QWidget()
+        loading_group.setStyleSheet("background: rgba(255, 255, 255, 0.7); border-radius: 10px; padding: 10px;")
+        loading_layout = QVBoxLayout(loading_group)
+        loading_layout.setSpacing(10)
+
+        # 进度条
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setStyleSheet("""
+            QProgressBar {
+                border: 2px solid #1a237e;
+                border-radius: 10px;
+                text-align: center;
+                background-color: rgba(255, 255, 255, 0.9);
+                height: 20px;
+                color: #1a237e;
+            }
+            QProgressBar::chunk {
+                background-color: 
+                    qlineargradient(x1:0, y1:0, x2:1, y2:0,
+                    stop:0 #1a237e, stop:1 #3949ab);
+                border-radius: 8px;
+            }
+        """)
+        loading_layout.addWidget(self.progress_bar)
+
+        # 状态标签
+        self.status_label = QLabel("正在初始化系统...")
+        self.status_label.setAlignment(Qt.AlignCenter)
+        self.status_label.setFont(QFont("Microsoft YaHei", 10))
+        self.status_label.setStyleSheet("color: #1a237e; font-weight: bold;")
+        loading_layout.addWidget(self.status_label)
+
+        content_layout.addWidget(loading_group)
+        content_layout.addStretch(1)
+
+        # 底部装饰
+        bottom_decoration = QLabel("● ● ●")
+        bottom_decoration.setAlignment(Qt.AlignCenter)
+        bottom_decoration.setFont(QFont("Arial", 12))
+        bottom_decoration.setStyleSheet("color: rgba(26, 35, 126, 0.3);")
+        content_layout.addWidget(bottom_decoration)
+
+        # 版权信息
+        copyright_label = QLabel("© 2025 浙江大学药物信息研究所 版权所有")
+        copyright_label.setAlignment(Qt.AlignCenter)
+        copyright_label.setFont(QFont("Microsoft YaHei", 9))
+        copyright_label.setStyleSheet("color: #3949ab;")
+        content_layout.addWidget(copyright_label)
+
+        # 将内容布局直接设置到背景标签上
+        self.background_label.setLayout(content_layout)
+
+        # 将背景标签添加到主布局
+        main_layout.addWidget(self.background_label)
+
+        # 启动定时器模拟加载过程
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.update_progress)
+        self.timer.start(50)
+
+        self.progress_value = 0
+
+    def update_background(self):
+        """更新背景图片，保持宽高比"""
+        if not self.background_image.isNull():
+            scaled_pixmap = self.background_image.scaled(
+                self.width(), self.height(),
+                Qt.KeepAspectRatioByExpanding, Qt.SmoothTransformation
+            )
+            self.background_label.setPixmap(scaled_pixmap)
+
+    def resizeEvent(self, event):
+        """窗口大小改变时更新背景"""
+        self.update_background()
+        super().resizeEvent(event)
+
+    def update_progress(self):
+        self.progress_value += 1
+        self.progress_bar.setValue(self.progress_value)
+
+        # 更新加载状态信息
+        if self.progress_value == 10:
+            self.status_label.setText("加载系统配置...")
+        elif self.progress_value == 25:
+            self.status_label.setText("初始化通信模块...")
+        elif self.progress_value == 40:
+            self.status_label.setText("检测硬件设备...")
+        elif self.progress_value == 55:
+            self.status_label.setText("加载阀门控制组件...")
+        elif self.progress_value == 65:
+            self.status_label.setText("加载泵控制组件...")
+        elif self.progress_value == 75:
+            self.status_label.setText("初始化传感器接口...")
+        elif self.progress_value == 85:
+            self.status_label.setText("启动用户界面...")
+        elif self.progress_value == 95:
+            self.status_label.setText("系统准备就绪...")
+        elif self.progress_value >= 100:
+            self.timer.stop()
+            # 添加一个短暂的延迟，让用户看到100%的进度
+            QTimer.singleShot(300, self.show_main_window)
+
+    def show_main_window(self):
+        """显示主窗口"""
+        self.close()
+        self.main_window = MainControlWindow()
+        self.main_window.showMaximized()  # 最大化显示主窗口
+
+
+# ============================ 八个阀门控制 ============================
+class EightValveControlWidget(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.serial_thread = None
+        self.device_address = 0x01
+        self.valve_states = [False] * 8
+        self.init_ui()
+        self.init_serial()
+
+    def init_ui(self):
+        layout = QVBoxLayout()
+
+        # 串口设置组
+        serial_group = QGroupBox("串口设置")
+        serial_layout = QGridLayout(serial_group)
+
+        serial_layout.addWidget(QLabel("串口:"), 0, 0)
+        self.port_combo = QComboBox()
+        self.refresh_ports()
+        serial_layout.addWidget(self.port_combo, 0, 1)
+
+        serial_layout.addWidget(QLabel("波特率:"), 1, 0)
+        self.baud_combo = QComboBox()
+        self.baud_combo.addItems(["9600", "19200", "38400", "57600", "115200"])
+        self.baud_combo.setCurrentText("9600")
+        serial_layout.addWidget(self.baud_combo, 1, 1)
+
+        self.connect_btn = QPushButton("打开串口")
+        self.connect_btn.clicked.connect(self.toggle_serial_connection)
+        serial_layout.addWidget(self.connect_btn, 2, 0, 1, 2)
+
+        layout.addWidget(serial_group)
+
+        # 阀门控制组
+        control_group = QGroupBox("8路阀门控制")
+        control_layout = QGridLayout(control_group)
+
+        # 添加表头
+        control_layout.addWidget(QLabel("阀门"), 0, 0)
+        control_layout.addWidget(QLabel("状态"), 0, 1)
+        control_layout.addWidget(QLabel("操作"), 0, 2)
+
+        self.state_labels = []
+        self.valve_buttons = []
+
+        for i in range(8):
+            valve_label = QLabel(f"阀门 {i + 1}")
+            control_layout.addWidget(valve_label, i + 1, 0)
+
+            state_label = QLabel("关闭")
+            state_label.setStyleSheet("color: #d32f2f; font-weight: 500;")
+            state_label.setAlignment(Qt.AlignCenter)
+            self.state_labels.append(state_label)
+            control_layout.addWidget(state_label, i + 1, 1)
+
+            btn_layout = QHBoxLayout()
+            on_btn = QPushButton("打开")
+            on_btn.clicked.connect(lambda checked, idx=i: self.control_valve(idx, True))
+            off_btn = QPushButton("关闭")
+            off_btn.clicked.connect(lambda checked, idx=i: self.control_valve(idx, False))
+            btn_layout.addWidget(on_btn)
+            btn_layout.addWidget(off_btn)
+            self.valve_buttons.append((on_btn, off_btn))
+            control_layout.addLayout(btn_layout, i + 1, 2)
+
+        # 全部操作按钮
+        all_btn_layout = QHBoxLayout()
+        all_on_btn = QPushButton("全部打开")
+        all_on_btn.clicked.connect(lambda: self.set_all_valves(True))
+        all_off_btn = QPushButton("全部关闭")
+        all_off_btn.clicked.connect(lambda: self.set_all_valves(False))
+        all_btn_layout.addWidget(all_on_btn)
+        all_btn_layout.addWidget(all_off_btn)
+        control_layout.addLayout(all_btn_layout, 9, 0, 1, 3)
+
+        layout.addWidget(control_group)
+        self.setLayout(layout)
+
+    def init_serial(self):
+        self.serial_thread = SerialThread()
+        self.serial_thread.response_received.connect(self.handle_response)
+        self.serial_thread.error_occurred.connect(self.handle_error)
+
+    def refresh_ports(self):
+        self.port_combo.clear()
+        ports = serial.tools.list_ports.comports()
+        for port in ports:
+            self.port_combo.addItem(port.device)
+        index = self.port_combo.findText("COM9")
+        if index >= 0:
+            self.port_combo.setCurrentIndex(index)
+
+    def toggle_serial_connection(self):
+        if self.serial_thread and self.serial_thread.isRunning():
+            self.disconnect_serial()
+        else:
+            self.connect_serial()
+
+    def connect_serial(self):
+        port = self.port_combo.currentText()
+        baudrate = int(self.baud_combo.currentText())
+
+        if not port:
+            QMessageBox.warning(self, "警告", "请选择串口")
+            return
+
+        self.serial_thread.port = port
+        self.serial_thread.baudrate = baudrate
+        self.serial_thread.start()
+
+        self.connect_btn.setText("关闭串口")
+        self.connect_btn.setStyleSheet("background-color: #f44336; color: white;")
+        QMessageBox.information(self, "成功", f"已连接到 {port}")
+
+    def disconnect_serial(self):
+        if self.serial_thread:
+            self.serial_thread.stop()
+
+        self.connect_btn.setText("打开串口")
+        self.connect_btn.setStyleSheet("background-color: #4CAF50; color: white;")
+        QMessageBox.information(self, "提示", "串口已断开")
+
+    def control_valve(self, valve_index, state):
+        if not self.serial_thread or not self.serial_thread.isRunning():
+            QMessageBox.warning(self, "警告", "串口未连接")
+            return
+
+        valve_address = valve_index
+        command = bytearray()
+        command.append(self.device_address)
+        command.append(0x05)
+        command.extend([0x00, valve_address])
+        command.extend([0xFF, 0x00] if state else [0x00, 0x00])
+        crc = calculate_crc16(command)
+        command.extend(crc)
+
+        self.serial_thread.send_command(command)
+        self.valve_states[valve_index] = state
+        self.update_valve_state_display(valve_index)
+
+        action = "打开" if state else "关闭"
+        QMessageBox.information(self, "成功", f"已发送{action}阀门 {valve_index + 1} 命令")
+
+    def set_all_valves(self, state):
+        if not self.serial_thread or not self.serial_thread.isRunning():
+            QMessageBox.warning(self, "警告", "串口未连接")
+            return
+
+        command = bytearray()
+        command.append(self.device_address)
+        command.append(0x0F)
+        command.extend([0x00, 0x00])
+        command.extend([0x00, 0x08])
+        command.append(0x01)
+        states_byte = 0
+        for i in range(8):
+            if state:
+                states_byte |= (1 << i)
+        command.append(states_byte)
+        crc = calculate_crc16(command)
+        command.extend(crc)
+
+        self.serial_thread.send_command(command)
+        self.valve_states = [state] * 8
+        for i in range(8):
+            self.update_valve_state_display(i)
+
+        action = "打开" if state else "关闭"
+        QMessageBox.information(self, "成功", f"已发送{action}所有阀门命令")
+
+    def update_valve_state_display(self, valve_index):
+        state = self.valve_states[valve_index]
+        if state:
+            self.state_labels[valve_index].setText("打开")
+            self.state_labels[valve_index].setStyleSheet("color: #4CAF50; font-weight: 500;")
+        else:
+            self.state_labels[valve_index].setText("关闭")
+            self.state_labels[valve_index].setStyleSheet("color: #d32f2f; font-weight: 500;")
+
+    def handle_response(self, data):
+        if data:
+            hex_data = ''.join(f'{b:02X} ' for b in data)
+            print(f"收到响应: {hex_data}")
+
+    def handle_error(self, error_msg):
+        QMessageBox.critical(self, "错误", error_msg)
+        self.disconnect_serial()
+
+
+# ============================ 三台泵控制 ============================
+class ThreePumpControlWidget(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.serial_port = 'COM14'
+        self.baudrate = 9600
+        self.pump_config = {
+            "进料泵": {"unit": 8, "speed_min": 0, "speed_max": 400},
+            "出料泵": {"unit": 55, "speed_min": 0, "speed_max": 400},
+            "分析泵": {"unit": 62, "speed_min": 0, "speed_max": 200}
+        }
+        self.register_address_high = 0x3001
+        self.register_address_low = 0x3002
+        self.coil_address = 0x1001
+        self.coil_rotate = 0x1003
+        self.client = None
+        self.is_connected = False
+        self.init_ui()
+        self.connect_modbus()
+
+    def init_ui(self):
+        layout = QVBoxLayout()
+
+        # 状态显示
+        status_group = QGroupBox("系统状态")
+        status_layout = QHBoxLayout()
+        self.connection_label = QLabel("未连接")
+        self.connection_label.setStyleSheet("color: #f44336; font-weight: bold;")
+        status_layout.addWidget(QLabel("Modbus连接:"))
+        status_layout.addWidget(self.connection_label)
+        status_layout.addWidget(QLabel("串口:"))
+        self.port_label = QLabel(f"{self.serial_port} ({self.baudrate}bps)")
+        status_layout.addWidget(self.port_label)
+        status_layout.addStretch()
+
+        self.reconnect_btn = QPushButton("重新连接")
+        self.reconnect_btn.clicked.connect(self.reconnect_modbus)
+        status_layout.addWidget(self.reconnect_btn)
+        status_group.setLayout(status_layout)
+        layout.addWidget(status_group)
+
+        # 泵控制表格
+        control_group = QGroupBox("泵控制")
+        control_layout = QVBoxLayout()
+        self.create_pump_table(control_layout)
+        control_group.setLayout(control_layout)
+        layout.addWidget(control_group)
+
+        # 批量操作
+        batch_group = QGroupBox("批量操作")
+        batch_layout = QHBoxLayout()
+        self.batch_start_btn = QPushButton("全部启动")
+        self.batch_start_btn.clicked.connect(self.batch_start_pumps)
+        batch_layout.addWidget(self.batch_start_btn)
+
+        self.batch_stop_btn = QPushButton("全部停止")
+        self.batch_stop_btn.clicked.connect(self.batch_stop_pumps)
+        batch_layout.addWidget(self.batch_stop_btn)
+
+        batch_speed_layout = QHBoxLayout()
+        batch_speed_layout.addWidget(QLabel("统一转速:"))
+        self.batch_speed_input = QLineEdit()
+        self.batch_speed_input.setMaximumWidth(80)
+        batch_speed_layout.addWidget(self.batch_speed_input)
+        batch_speed_layout.addWidget(QLabel("RPM"))
+
+        self.batch_set_speed_btn = QPushButton("批量设置转速")
+        self.batch_set_speed_btn.clicked.connect(self.batch_set_speed)
+        batch_speed_layout.addWidget(self.batch_set_speed_btn)
+        batch_layout.addLayout(batch_speed_layout)
+        batch_group.setLayout(batch_layout)
+        layout.addWidget(batch_group)
+
+        # 日志
+        log_group = QGroupBox("操作日志")
+        log_layout = QVBoxLayout()
+        self.log_text = QTextEdit()
+        self.log_text.setMaximumHeight(150)
+        self.log_text.setReadOnly(True)
+        clear_btn = QPushButton("清空日志")
+        clear_btn.clicked.connect(self.clear_log)
+        log_layout.addWidget(self.log_text)
+        log_layout.addWidget(clear_btn)
+        log_group.setLayout(log_layout)
+        layout.addWidget(log_group)
+
+        self.setLayout(layout)
+
+    def create_pump_table(self, layout):
+        self.table = QTableWidget(3, 8)
+        self.table.setHorizontalHeaderLabels(
+            ['泵名称', '设备地址', '状态', '启动/停止', '转速(RPM)', '设置转速', '方向', '设置方向'])
+
+        # 设置列宽
+        for i, width in enumerate([100, 80, 80, 120, 100, 100, 100, 100]):
+            self.table.setColumnWidth(i, width)
+
+        pumps = list(self.pump_config.keys())
+        for row, pump_name in enumerate(pumps):
+            config = self.pump_config[pump_name]
+
+            # 泵名称
+            item = QTableWidgetItem(pump_name)
+            item.setTextAlignment(Qt.AlignCenter)
+            self.table.setItem(row, 0, item)
+
+            # 设备地址
+            item = QTableWidgetItem(str(config["unit"]))
+            item.setTextAlignment(Qt.AlignCenter)
+            self.table.setItem(row, 1, item)
+
+            # 状态显示
+            status_item = QTableWidgetItem("未知")
+            status_item.setTextAlignment(Qt.AlignCenter)
+            self.table.setItem(row, 2, status_item)
+
+            # 启动/停止按钮
+            button_widget = QWidget()
+            button_layout = QHBoxLayout(button_widget)
+
+            start_button = QPushButton('启动')
+            start_button.setObjectName("start")
+            start_button.clicked.connect(lambda _, r=row: self.start_pump(r))
+
+            stop_button = QPushButton('停止')
+            stop_button.setObjectName("stop")
+            stop_button.clicked.connect(lambda _, r=row: self.stop_pump(r))
+
+            button_layout.addWidget(start_button)
+            button_layout.addWidget(stop_button)
+            self.table.setCellWidget(row, 3, button_widget)
+
+            # 转速输入框
+            speed_input = QLineEdit()
+            speed_input.setAlignment(Qt.AlignCenter)
+            self.table.setCellWidget(row, 4, speed_input)
+
+            # 设置转速按钮
+            speed_button = QPushButton('设置转速')
+            speed_button.clicked.connect(lambda _, r=row: self.set_speed(r))
+            self.table.setCellWidget(row, 5, speed_button)
+
+            # 方向选择框
+            direction_combo = QComboBox()
+            direction_combo.addItems(['顺时针', '逆时针'])
+            self.table.setCellWidget(row, 6, direction_combo)
+
+            # 设置方向按钮
+            direction_button = QPushButton('设置方向')
+            direction_button.clicked.connect(lambda _, r=row: self.set_direction(r))
+            self.table.setCellWidget(row, 7, direction_button)
+
+        layout.addWidget(self.table)
+
+    def connect_modbus(self):
+        try:
+            self.client = ModbusClient(method='rtu', port=self.serial_port,
+                                       baudrate=self.baudrate, timeout=2)
+            connection = self.client.connect()
+
+            if connection:
+                self.is_connected = True
+                self.connection_label.setText("已连接")
+                self.connection_label.setStyleSheet("color: #4CAF50; font-weight: bold;")
+                self.log_message(f"Modbus连接成功: {self.serial_port}")
+            else:
+                raise Exception("串口连接失败")
+
+        except Exception as e:
+            self.is_connected = False
+            self.connection_label.setText("连接失败")
+            self.log_message(f"Modbus连接失败: {str(e)}")
+
+    def reconnect_modbus(self):
+        self.log_message("重新连接Modbus设备...")
+        if self.client:
+            try:
+                self.client.close()
+            except:
+                pass
+        self.connect_modbus()
+
+    def control_pump(self, state, unit):
+        """控制泵启停"""
+        if not self.is_connected:
+            QMessageBox.warning(self, "连接错误", "Modbus设备未连接")
+            return False
+
+        try:
+            result = self.client.write_coil(self.coil_address, state, unit=unit)
+            time.sleep(0.1)
+            return True
+        except Exception as e:
+            self.log_message(f"控制泵{unit}启停异常: {str(e)}")
+            return False
+
+    def control_rotate(self, state, unit):
+        """控制泵方向"""
+        if not self.is_connected:
+            QMessageBox.warning(self, "连接错误", "Modbus设备未连接")
+            return False
+
+        try:
+            result = self.client.write_coil(self.coil_rotate, state, unit=unit)
+            time.sleep(0.1)
+            return True
+        except Exception as e:
+            self.log_message(f"控制泵{unit}方向异常: {str(e)}")
+            return False
+
+    def control_pump_speed(self, speed_float, unit):
+        """控制泵转速"""
+        if not self.is_connected:
+            QMessageBox.warning(self, "连接错误", "Modbus设备未连接")
+            return False
+
+        try:
+            # 将浮点数转换为字节
+            float_bytes = struct.pack('!f', speed_float)
+
+            # 转换为16位整数
+            high_value = (float_bytes[0] << 8) | float_bytes[1]
+            low_value = (float_bytes[2] << 8) | float_bytes[3]
+
+            # 写入寄存器
+            try:
+                result_high = self.client.write_register(self.register_address_high, high_value, unit=unit)
+                time.sleep(0.05)
+                result_low = self.client.write_register(self.register_address_low, low_value, unit=unit)
+                time.sleep(0.1)
+                return True
+            except Exception as e:
+                self.log_message(f"写入寄存器异常: {str(e)}")
+                return False
+
+        except Exception as e:
+            self.log_message(f"设置泵{unit}转速异常: {str(e)}")
+            return False
+
+    def start_pump(self, row):
+        pump_name = list(self.pump_config.keys())[row]
+        unit = self.pump_config[pump_name]["unit"]
+
+        success = self.control_pump(True, unit)
+        if success:
+            self.log_message(f"启动{pump_name}(地址:{unit}) - 成功")
+            self.update_pump_status(row, "运行中")
+        else:
+            self.log_message(f"启动{pump_name}(地址:{unit}) - 失败")
+            QMessageBox.warning(self, "操作提示", f"启动{pump_name}通信异常，请检查设备状态")
+
+    def stop_pump(self, row):
+        pump_name = list(self.pump_config.keys())[row]
+        unit = self.pump_config[pump_name]["unit"]
+
+        success = self.control_pump(False, unit)
+        if success:
+            self.log_message(f"停止{pump_name}(地址:{unit}) - 成功")
+            self.update_pump_status(row, "已停止")
+        else:
+            self.log_message(f"停止{pump_name}(地址:{unit}) - 失败")
+            QMessageBox.warning(self, "操作提示", f"停止{pump_name}通信异常，请检查设备状态")
+
+    def set_speed(self, row):
+        pump_name = list(self.pump_config.keys())[row]
+        unit = self.pump_config[pump_name]["unit"]
+        speed_min = self.pump_config[pump_name]["speed_min"]
+        speed_max = self.pump_config[pump_name]["speed_max"]
+
+        speed_input = self.table.cellWidget(row, 4)
+        speed_text = speed_input.text().strip()
+
+        if not speed_text:
+            QMessageBox.warning(self, "输入错误", "请输入转速值")
+            return
+
+        try:
+            speed = float(speed_text)
+            if speed < speed_min or speed > speed_max:
+                QMessageBox.warning(self, "输入错误", f"转速必须在 {speed_min}-{speed_max} RPM 范围内")
+                return
+
+            success = self.control_pump_speed(speed, unit)
+            if success:
+                self.log_message(f"设置{pump_name}转速为 {speed} RPM - 成功")
+            else:
+                self.log_message(f"设置{pump_name}转速为 {speed} RPM - 失败")
+                QMessageBox.warning(self, "操作提示", f"设置{pump_name}转速通信异常")
+
+        except ValueError:
+            QMessageBox.warning(self, "输入错误", "请输入有效的数字")
+
+    def set_direction(self, row):
+        pump_name = list(self.pump_config.keys())[row]
+        unit = self.pump_config[pump_name]["unit"]
+
+        direction_combo = self.table.cellWidget(row, 6)
+        direction_index = direction_combo.currentIndex()
+        state = (direction_index == 0)  # 0=顺时针, 1=逆时针
+
+        success = self.control_rotate(state, unit)
+        if success:
+            direction_text = "顺时针" if state else "逆时针"
+            self.log_message(f"设置{pump_name}方向为 {direction_text} - 成功")
+        else:
+            self.log_message(f"设置{pump_name}方向 - 失败")
+            QMessageBox.warning(self, "操作提示", f"设置{pump_name}方向通信异常")
+
+    def batch_start_pumps(self):
+        for row in range(len(self.pump_config)):
+            self.start_pump(row)
+
+    def batch_stop_pumps(self):
+        for row in range(len(self.pump_config)):
+            self.stop_pump(row)
+
+    def batch_set_speed(self):
+        speed_text = self.batch_speed_input.text().strip()
+        if not speed_text:
+            QMessageBox.warning(self, "输入错误", "请输入转速值")
+            return
+
+        try:
+            speed = float(speed_text)
+            for row, pump_name in enumerate(self.pump_config.keys()):
+                speed_min = self.pump_config[pump_name]["speed_min"]
+                speed_max = self.pump_config[pump_name]["speed_max"]
+
+                if speed_min <= speed <= speed_max:
+                    speed_input = self.table.cellWidget(row, 4)
+                    speed_input.setText(str(speed))
+                    self.set_speed(row)
+                else:
+                    QMessageBox.warning(self, "范围错误",
+                                        f"{pump_name}的转速范围是 {speed_min}-{speed_max} RPM")
+        except ValueError:
+            QMessageBox.warning(self, "输入错误", "请输入有效的数字")
+
+    def update_pump_status(self, row, status):
+        status_item = self.table.item(row, 2)
+        if status_item:
+            status_item.setText(status)
+            if status == "运行中":
+                status_item.setForeground(Qt.darkGreen)
+            else:
+                status_item.setForeground(Qt.darkRed)
+
+    def log_message(self, message):
+        timestamp = time.strftime("%H:%M:%S")
+        self.log_text.append(f"[{timestamp}] {message}")
+        self.log_text.verticalScrollBar().setValue(
+            self.log_text.verticalScrollBar().maximum()
+        )
+
+    def clear_log(self):
+        self.log_text.clear()
+        self.log_message("日志已清空")
+
+
+# ============================ 两个红外液位检测器 ============================
+class InfraredLevelSensorWidget(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.modbus1 = None
+        self.modbus2 = None
+        self.connected1 = False
+        self.connected2 = False
+        self.init_ui()
+
+    def init_ui(self):
+        layout = QVBoxLayout()
+
+        # 串口设置区域
+        com_group = QGroupBox("串口设置")
+        com_layout = QVBoxLayout()
+
+        # 传感器1串口设置
+        com1_layout = QHBoxLayout()
+        com1_layout.addWidget(QLabel("传感器1 端口:"))
+        self.port1_combo = QComboBox()
+        self.port1_combo.addItems([f"COM{i}" for i in range(1, 21)])
+        self.port1_combo.setCurrentText("COM1")
+        com1_layout.addWidget(self.port1_combo)
+
+        com1_layout.addWidget(QLabel("波特率:"))
+        self.baud1_combo = QComboBox()
+        self.baud1_combo.addItems(["1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200"])
+        self.baud1_combo.setCurrentText("9600")
+        com1_layout.addWidget(self.baud1_combo)
+
+        self.connect1_btn = QPushButton("连接传感器1")
+        self.connect1_btn.clicked.connect(lambda: self.toggle_connection(1))
+        com1_layout.addWidget(self.connect1_btn)
+        com_layout.addLayout(com1_layout)
+
+        # 传感器2串口设置
+        com2_layout = QHBoxLayout()
+        com2_layout.addWidget(QLabel("传感器2 端口:"))
+        self.port2_combo = QComboBox()
+        self.port2_combo.addItems([f"COM{i}" for i in range(1, 21)])
+        self.port2_combo.setCurrentText("COM2")
+        com2_layout.addWidget(self.port2_combo)
+
+        com2_layout.addWidget(QLabel("波特率:"))
+        self.baud2_combo = QComboBox()
+        self.baud2_combo.addItems(["1200", "2400", "4800", "9600", "19200", "38400", "57600", "115200"])
+        self.baud2_combo.setCurrentText("9600")
+        com2_layout.addWidget(self.baud2_combo)
+
+        self.connect2_btn = QPushButton("连接传感器2")
+        self.connect2_btn.clicked.connect(lambda: self.toggle_connection(2))
+        com2_layout.addWidget(self.connect2_btn)
+        com_layout.addLayout(com2_layout)
+
+        com_group.setLayout(com_layout)
+        layout.addWidget(com_group)
+
+        # 传感器控制区域
+        sensor_layout = QHBoxLayout()
+        self.sensor1_widget = SingleSensorWidget(1, parent=self)
+        self.sensor2_widget = SingleSensorWidget(2, parent=self)
+        sensor_layout.addWidget(self.sensor1_widget)
+        sensor_layout.addWidget(self.sensor2_widget)
+        layout.addLayout(sensor_layout)
+
+        self.setLayout(layout)
+
+    def toggle_connection(self, sensor_id):
+        if sensor_id == 1:
+            if self.connected1:
+                if self.modbus1:
+                    self.modbus1.close()
+                self.connect1_btn.setText("连接传感器1")
+                self.connected1 = False
+                QMessageBox.information(self, "提示", "传感器1已断开连接")
+            else:
+                try:
+                    port = self.port1_combo.currentText()
+                    baudrate = int(self.baud1_combo.currentText())
+
+                    self.modbus1 = ModbusRTU(port, baudrate)
+                    if self.modbus1.ser and self.modbus1.ser.is_open:
+                        self.sensor1_widget.modbus = self.modbus1
+                        self.connect1_btn.setText("断开传感器1")
+                        self.connected1 = True
+                        QMessageBox.information(self, "成功", f"传感器1成功连接到 {port}")
+                    else:
+                        QMessageBox.critical(self, "连接错误", f"传感器1无法打开串口 {port}")
+                except Exception as e:
+                    QMessageBox.critical(self, "连接错误", f"传感器1连接失败: {str(e)}")
+        else:
+            if self.connected2:
+                if self.modbus2:
+                    self.modbus2.close()
+                self.connect2_btn.setText("连接传感器2")
+                self.connected2 = False
+                QMessageBox.information(self, "提示", "传感器2已断开连接")
+            else:
+                try:
+                    port = self.port2_combo.currentText()
+                    baudrate = int(self.baud2_combo.currentText())
+
+                    self.modbus2 = ModbusRTU(port, baudrate)
+                    if self.modbus2.ser and self.modbus2.ser.is_open:
+                        self.sensor2_widget.modbus = self.modbus2
+                        self.connect2_btn.setText("断开传感器2")
+                        self.connected2 = True
+                        QMessageBox.information(self, "成功", f"传感器2成功连接到 {port}")
+                    else:
+                        QMessageBox.critical(self, "连接错误", f"传感器2无法打开串口 {port}")
+                except Exception as e:
+                    QMessageBox.critical(self, "连接错误", f"传感器2连接失败: {str(e)}")
+
+
+class SingleSensorWidget(QWidget):
+    def __init__(self, sensor_id, modbus=None, parent=None):
+        super().__init__(parent)
+        self.sensor_id = sensor_id
+        self.modbus = modbus
+        self.current_address = 1
+        self.container_depth = 25.0
+        self.device_params = {
+            'address': 0, 'baudrate': 0, 'unit': 0,
+            'decimal': 0, 'measurement': 0, 'zero_point': 0, 'full_point': 0
+        }
+        self.init_ui()
+
+    def init_ui(self):
+        layout = QVBoxLayout()
+
+        info_group = QGroupBox(f"传感器 {self.sensor_id}")
+        info_layout = QVBoxLayout()
+
+        # 当前地址
+        addr_layout = QHBoxLayout()
+        addr_layout.addWidget(QLabel("当前地址:"))
+        self.addr_label = QLabel(str(self.current_address))
+        self.addr_label.setStyleSheet("font-weight: bold; color: blue;")
+        addr_layout.addWidget(self.addr_label)
+        info_layout.addLayout(addr_layout)
+
+        # 深度显示
+        depth_layout = QHBoxLayout()
+        depth_layout.addWidget(QLabel("当前深度:"))
+        self.depth_label = QLabel("0.0 cm")
+        self.depth_label.setStyleSheet("font-size: 14pt; font-weight: bold; color: green;")
+        depth_layout.addWidget(self.depth_label)
+        info_layout.addLayout(depth_layout)
+
+        # 原始值显示
+        raw_layout = QHBoxLayout()
+        raw_layout.addWidget(QLabel("测量值:"))
+        self.raw_value_label = QLabel("0")
+        raw_layout.addWidget(self.raw_value_label)
+        info_layout.addLayout(raw_layout)
+
+        info_group.setLayout(info_layout)
+        layout.addWidget(info_group)
+
+        # 读取参数按钮
+        btn_layout = QHBoxLayout()
+        self.read_params_btn = QPushButton("读取参数")
+        self.read_params_btn.clicked.connect(self.read_all_parameters)
+        btn_layout.addWidget(self.read_params_btn)
+
+        self.test_btn = QPushButton("测试通信")
+        self.test_btn.clicked.connect(self.test_communication)
+        btn_layout.addWidget(self.test_btn)
+
+        layout.addLayout(btn_layout)
+
+        self.setLayout(layout)
+
+    def read_all_parameters(self):
+        if not self.modbus or not self.modbus.ser.is_open:
+            QMessageBox.warning(self, "错误", "未连接到传感器")
+            return False
+
+        try:
+            values = self.modbus.read_registers(self.current_address, 0x0000, 7)
+            if values and len(values) == 7:
+                address, baudrate, unit, decimal, measurement, zero_point, full_point = values
+                self.device_params = {
+                    'address': address, 'baudrate': baudrate, 'unit': unit,
+                    'decimal': decimal, 'measurement': measurement,
+                    'zero_point': zero_point, 'full_point': full_point
+                }
+                depth = self.calculate_depth(measurement, zero_point, full_point)
+                self.addr_label.setText(str(address))
+                self.raw_value_label.setText(str(measurement))
+                self.depth_label.setText(f"{depth:.2f} cm")
+                QMessageBox.information(self, "成功", f"传感器{self.sensor_id}参数读取成功")
+                return True
+            else:
+                QMessageBox.warning(self, "错误", f"传感器{self.sensor_id}参数读取失败")
+        except Exception as e:
+            QMessageBox.warning(self, "错误", f"读取传感器{self.sensor_id}参数错误: {str(e)}")
+        return False
+
+    def test_communication(self):
+        if not self.modbus or not self.modbus.ser.is_open:
+            QMessageBox.warning(self, "错误", "未连接到传感器")
+            return False
+
+        values = self.modbus.read_registers(self.current_address, 0x0000, 1)
+        if values and len(values) == 1:
+            QMessageBox.information(self, "测试成功", f"传感器{self.sensor_id}通信正常 - 设备地址: {values[0]}")
+            return True
+        else:
+            QMessageBox.warning(self, "测试失败", f"传感器{self.sensor_id}通信测试失败")
+            return False
+
+    def calculate_depth(self, measurement, zero_point, full_point):
+        if full_point == zero_point:
+            return 0.0
+        if self.sensor_id == 2:
+            depth = self.container_depth - (measurement - zero_point) * self.container_depth / (full_point - zero_point)
+        else:
+            depth = (measurement - zero_point) * self.container_depth / (full_point - zero_point)
+        return max(0.0, min(depth, self.container_depth))
+
+
+class ModbusRTU:
+    def __init__(self, port, baudrate=9600):
+        self.ser = None
+        self.port = port
+        self.baudrate = baudrate
+        self.connect()
+
+    def connect(self):
+        try:
+            if self.ser and self.ser.is_open:
+                self.ser.close()
+
+            self.ser = serial.Serial(
+                port=self.port,
+                baudrate=self.baudrate,
+                bytesize=serial.EIGHTBITS,
+                parity=serial.PARITY_NONE,
+                stopbits=serial.STOPBITS_ONE,
+                timeout=0.5
+            )
+            return True
+        except Exception as e:
+            print(f"串口连接错误: {str(e)}")
+            return False
+
+    def calculate_crc(self, data):
+        crc = 0xFFFF
+        for byte in data:
+            crc ^= byte
+            for _ in range(8):
+                if crc & 0x0001:
+                    crc = (crc >> 1) ^ 0xA001
+                else:
+                    crc = crc >> 1
+        return crc.to_bytes(2, 'little')
+
+    def read_registers(self, address, reg_address, count):
+        data = struct.pack('>H', reg_address) + struct.pack('>H', count)
+        response = self.send_command(address, 0x03, data)
+
+        if not response or len(response) < 5:
+            return None
+
+        received_crc = response[-2:]
+        calculated_crc = self.calculate_crc(response[:-2])
+        if received_crc != calculated_crc:
+            return None
+
+        byte_count = response[2]
+        if byte_count != count * 2:
+            return None
+
+        values = []
+        for i in range(3, 3 + byte_count, 2):
+            val = struct.unpack('>h', response[i:i + 2])[0]
+            values.append(val)
+
+        return values
+
+    def send_command(self, address, function_code, data):
+        try:
+            if not self.ser or not self.ser.is_open:
+                return None
+
+            message = bytes([address, function_code]) + data
+            crc = self.calculate_crc(message)
+            full_message = message + crc
+
+            self.ser.reset_input_buffer()
+            self.ser.write(full_message)
+            time.sleep(0.1)
+            response = self.ser.read(256)
+
+            return response
+        except Exception as e:
+            print(f"发送命令错误: {str(e)}")
+            return None
+
+    def close(self):
+        if self.ser and self.ser.is_open:
+            self.ser.close()
+
+
+# ============================ 水质监测 ============================
+class WaterQualityMonitorWidget(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.serial_worker = SerialWorker()
+        self.serial_worker.data_ready.connect(self.update_data)
+        self.serial_worker.status_update.connect(self.update_status)
+        self.time_data = []
+        self.ph_data = []
+        self.diandao_data = []
+        self.orp_data = []
+        self.timestamp_data = []  # 存储时间戳
+        self.counter = 0
+        self.start_time = time.time()
+        self.init_ui()
+        self.timer = QTimer()
+        self.timer.timeout.connect(self.update_plots)
+        self.timer.start(100)
+
+    def init_ui(self):
+        layout = QHBoxLayout()
+
+        # 左侧控制面板
+        control_panel = QFrame()
+        control_panel.setFrameShape(QFrame.StyledPanel)
+        control_panel.setFixedWidth(300)
+        control_layout = QVBoxLayout(control_panel)
+
+        # 串口信息
+        port_group = QGroupBox("串口设置")
+        port_layout = QVBoxLayout()
+        self.connect_btn = QPushButton("连接COM16")
+        self.connect_btn.clicked.connect(self.toggle_connection)
+        self.start_btn = QPushButton("开始监测")
+        self.start_btn.clicked.connect(self.toggle_monitoring)
+        self.start_btn.setEnabled(False)
+        port_layout.addWidget(self.connect_btn)
+        port_layout.addWidget(self.start_btn)
+
+        # 添加导出按钮
+        self.export_btn = QPushButton("导出数据到CSV")
+        self.export_btn.clicked.connect(self.export_data_to_csv)
+        self.export_btn.setEnabled(False)
+        port_layout.addWidget(self.export_btn)
+
+        port_group.setLayout(port_layout)
+
+        # 数据显示
+        data_group = QGroupBox("实时数据")
+        data_layout = QVBoxLayout()
+        self.ph_label = QLabel("pH: --")
+        self.diandao_label = QLabel("电导率: --")
+        self.orp_label = QLabel("ORP: --")
+        self.time_label = QLabel("运行时间: 0s")
+        self.counter_label = QLabel("采集次数: 0")
+        data_layout.addWidget(self.ph_label)
+        data_layout.addWidget(self.diandao_label)
+        data_layout.addWidget(self.orp_label)
+        data_layout.addWidget(self.time_label)
+        data_layout.addWidget(self.counter_label)
+        data_group.setLayout(data_layout)
+
+        control_layout.addWidget(port_group)
+        control_layout.addWidget(data_group)
+        control_layout.addStretch()
+
+        # 右侧图表区域
+        chart_widget = QWidget()
+        chart_layout = QVBoxLayout(chart_widget)
+
+        # pH图表
+        ph_frame = QFrame()
+        ph_layout = QVBoxLayout(ph_frame)
+        ph_layout.addWidget(QLabel("pH值实时监测"))
+        self.ph_plot = pg.PlotWidget()
+        self.ph_plot.setLabel('left', 'pH值')
+        self.ph_plot.setLabel('bottom', '时间', 's')
+        self.ph_curve = self.ph_plot.plot(pen='r')
+        ph_layout.addWidget(self.ph_plot)
+
+        # 电导率图表
+        diandao_frame = QFrame()
+        diandao_layout = QVBoxLayout(diandao_frame)
+        diandao_layout.addWidget(QLabel("电导率实时监测"))
+        self.diandao_plot = pg.PlotWidget()
+        self.diandao_plot.setLabel('left', '电导率')
+        self.diandao_plot.setLabel('bottom', '时间', 's')
+        self.diandao_curve = self.diandao_plot.plot(pen='g')
+        diandao_layout.addWidget(self.diandao_plot)
+
+        # ORP图表
+        orp_frame = QFrame()
+        orp_layout = QVBoxLayout(orp_frame)
+        orp_layout.addWidget(QLabel("ORP实时监测"))
+        self.orp_plot = pg.PlotWidget()
+        self.orp_plot.setLabel('left', 'ORP')
+        self.orp_plot.setLabel('bottom', '时间', 's')
+        self.orp_curve = self.orp_plot.plot(pen='b')
+        orp_layout.addWidget(self.orp_plot)
+
+        splitter = QSplitter(Qt.Vertical)
+        splitter.addWidget(ph_frame)
+        splitter.addWidget(diandao_frame)
+        splitter.addWidget(orp_frame)
+        chart_layout.addWidget(splitter)
+
+        layout.addWidget(control_panel)
+        layout.addWidget(chart_widget)
+        self.setLayout(layout)
+
+    def toggle_connection(self):
+        if self.serial_worker.serial_port and self.serial_worker.serial_port.is_open:
+            self.serial_worker.disconnect_serial()
+            self.connect_btn.setText("连接COM16")
+            self.start_btn.setEnabled(False)
+            self.start_btn.setText("开始监测")
+            self.export_btn.setEnabled(False)
+            QMessageBox.information(self, "提示", "COM16已断开连接")
+        else:
+            if self.serial_worker.connect_serial("COM16"):
+                self.connect_btn.setText("断开连接")
+                self.start_btn.setEnabled(True)
+                QMessageBox.information(self, "成功", "COM16连接成功")
+            else:
+                QMessageBox.warning(self, "错误", "无法连接COM16端口")
+
+    def toggle_monitoring(self):
+        if self.serial_worker.is_running:
+            # 弹出提醒窗口，询问是否导出数据
+            reply = QMessageBox.question(self, "停止监测",
+                                         "是否要导出数据后再停止监测？\n\n点击'是'导出数据，点击'否'直接停止监测",
+                                         QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel)
+
+            if reply == QMessageBox.Yes:
+                # 导出数据
+                self.export_data_to_csv()
+                # 停止监测
+                self.serial_worker.stop_reading()
+                self.start_btn.setText("开始监测")
+                self.export_btn.setEnabled(True)
+                QMessageBox.information(self, "提示", "监测已停止，数据已导出")
+            elif reply == QMessageBox.No:
+                # 直接停止监测
+                self.serial_worker.stop_reading()
+                self.start_btn.setText("开始监测")
+                self.export_btn.setEnabled(True)
+                QMessageBox.information(self, "提示", "监测已停止")
+            # 如果点击Cancel，什么都不做
+        else:
+            # 清空之前的数据
+            self.time_data.clear()
+            self.ph_data.clear()
+            self.diandao_data.clear()
+            self.orp_data.clear()
+            self.timestamp_data.clear()
+            self.counter = 0
+            self.start_time = time.time()
+
+            self.serial_worker.start_reading()
+            self.start_btn.setText("停止监测")
+            self.export_btn.setEnabled(False)  # 监测过程中不允许导出
+            QMessageBox.information(self, "提示", "开始监测数据...")
+
+    def update_data(self, ph, diandao, orp):
+        current_time = time.time() - self.start_time
+        self.time_data.append(current_time)
+        self.ph_data.append(ph)
+        self.diandao_data.append(diandao)
+        self.orp_data.append(orp)
+        self.timestamp_data.append(datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+        self.ph_label.setText(f"pH: {ph:.2f}")
+        self.diandao_label.setText(f"电导率: {diandao:.2f}")
+        self.orp_label.setText(f"ORP: {orp:.2f}")
+        self.time_label.setText(f"运行时间: {current_time:.1f}s")
+        self.counter_label.setText(f"采集次数: {len(self.time_data)}")
+        self.counter += 1
+
+    def update_status(self, message):
+        print(f"状态更新: {message}")
+
+    def update_plots(self):
+        if self.time_data:
+            self.ph_curve.setData(self.time_data, self.ph_data)
+            self.diandao_curve.setData(self.time_data, self.diandao_data)
+            self.orp_curve.setData(self.time_data, self.orp_data)
+
+    def export_data_to_csv(self):
+        """导出数据到CSV文件"""
+        if not self.time_data:
+            QMessageBox.warning(self, "警告", "没有数据可导出")
+            return
+
+        # 选择保存路径
+        file_path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出数据到CSV文件",
+            f"水质监测数据_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
+            "CSV Files (*.csv)"
+        )
+
+        if not file_path:
+            return  # 用户取消了保存
+
+        try:
+            with open(file_path, 'w', newline='', encoding='utf-8') as csvfile:
+                writer = csv.writer(csvfile)
+
+                # 写入文件头
+                writer.writerow(['时间戳', '运行时间(s)', 'pH值', '电导率', 'ORP'])
+
+                # 写入数据
+                for i in range(len(self.time_data)):
+                    writer.writerow([
+                        self.timestamp_data[i],
+                        f"{self.time_data[i]:.2f}",
+                        f"{self.ph_data[i]:.2f}",
+                        f"{self.diandao_data[i]:.2f}",
+                        f"{self.orp_data[i]:.2f}"
+                    ])
+
+            QMessageBox.information(self, "成功", f"数据已成功导出到:\n{file_path}")
+
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"导出数据时发生错误:\n{str(e)}")
+
+
+class SerialWorker(QtCore.QObject):
+    data_ready = QtCore.pyqtSignal(float, float, float)
+    status_update = QtCore.pyqtSignal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.serial_port = None
+        self.is_running = False
+        self.frame_1 = [0x01, 0x03, 0x00, 0x01, 0x00, 0x02]
+        self.frame_2 = [0x02, 0x03, 0x00, 0x00, 0x00, 0x02]
+        self.frame_3 = [0x03, 0x03, 0x00, 0x01, 0x00, 0x02]
+        crc_1 = crc_modbus(self.frame_1)
+        self.full_frame_1 = self.frame_1 + crc_1
+        crc_2 = crc_modbus(self.frame_2)
+        self.full_frame_2 = self.frame_2 + crc_2
+        crc_3 = crc_modbus(self.frame_3)
+        self.full_frame_3 = self.frame_3 + crc_3
+
+    def connect_serial(self, port_name):
+        try:
+            self.serial_port = serial.Serial(
+                port=port_name,
+                baudrate=9600,
+                bytesize=serial.EIGHTBITS,
+                parity=serial.PARITY_NONE,
+                stopbits=serial.STOPBITS_ONE,
+                timeout=1
+            )
+            return True
+        except Exception as e:
+            print(f"串口连接失败: {e}")
+            return False
+
+    def disconnect_serial(self):
+        if self.serial_port and self.serial_port.is_open:
+            self.serial_port.close()
+        self.serial_port = None
+
+    def start_reading(self):
+        self.is_running = True
+        import threading
+        threading.Thread(target=self.read_data_loop, daemon=True).start()
+
+    def stop_reading(self):
+        self.is_running = False
+
+    def read_data_loop(self):
+        while self.is_running and self.serial_port and self.serial_port.is_open:
+            try:
+                # 读取pH数据
+                self.serial_port.write(bytes(self.full_frame_1))
+                time.sleep(0.5)
+                response_1 = self.serial_port.read(9)
+                data_ph = convert_and_reorder_to_float(response_1) if len(response_1) == 9 else 0.0
+
+                # 读取电导率数据
+                self.serial_port.write(bytes(self.full_frame_2))
+                time.sleep(0.5)
+                response_2 = self.serial_port.read(9)
+                data_diandao = convert_and_reorder_to_float(response_2) if len(response_2) == 9 else 0.0
+
+                # 读取ORP数据
+                self.serial_port.write(bytes(self.full_frame_3))
+                time.sleep(0.5)
+                response_3 = self.serial_port.read(9)
+                data_orp = convert_and_reorder_to_float(response_3) if len(response_3) == 9 else 0.0
+
+                self.data_ready.emit(data_ph, data_diandao, data_orp)
+            except Exception as e:
+                self.status_update.emit(f"读取数据时出错: {e}")
+                time.sleep(1)
+
+
+# ============================ 真空阀控制 ============================
+class VacuumValveControlWidget(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.serial_thread = None
+        self.device_address = 0x01
+        self.valve_state = False
+        self.init_ui()
+        self.init_serial()
+
+    def init_ui(self):
+        layout = QVBoxLayout()
+
+        # 串口设置组
+        serial_group = QGroupBox("串口设置")
+        serial_layout = QGridLayout(serial_group)
+
+        serial_layout.addWidget(QLabel("串口:"), 0, 0)
+        self.port_combo = QComboBox()
+        self.refresh_ports()
+        serial_layout.addWidget(self.port_combo, 0, 1)
+
+        serial_layout.addWidget(QLabel("波特率:"), 1, 0)
+        self.baud_combo = QComboBox()
+        self.baud_combo.addItems(["9600", "19200", "38400", "57600", "115200"])
+        self.baud_combo.setCurrentText("9600")
+        serial_layout.addWidget(self.baud_combo, 1, 1)
+
+        self.connect_btn = QPushButton("打开串口")
+        self.connect_btn.clicked.connect(self.toggle_serial_connection)
+        serial_layout.addWidget(self.connect_btn, 2, 0, 1, 2)
+
+        layout.addWidget(serial_group)
+
+        # 阀门控制组
+        control_group = QGroupBox("气压调节阀门控制")
+        control_layout = QGridLayout(control_group)
+
+        control_layout.addWidget(QLabel("阀门名称"), 0, 0)
+        control_layout.addWidget(QLabel("当前状态"), 0, 1)
+        control_layout.addWidget(QLabel("操作"), 0, 2)
+
+        valve_label = QLabel("气压调节阀门")
+        valve_label.setStyleSheet("font-weight: 500; font-size: 12pt;")
+        control_layout.addWidget(valve_label, 1, 0)
+
+        self.state_label = QLabel("关闭")
+        self.state_label.setStyleSheet("color: #d32f2f; font-weight: 500; font-size: 12pt;")
+        self.state_label.setAlignment(Qt.AlignCenter)
+        control_layout.addWidget(self.state_label, 1, 1)
+
+        btn_layout = QHBoxLayout()
+        self.on_btn = QPushButton("打开阀门")
+        self.on_btn.clicked.connect(lambda: self.control_valve(True))
+        self.off_btn = QPushButton("关闭阀门")
+        self.off_btn.clicked.connect(lambda: self.control_valve(False))
+        btn_layout.addWidget(self.on_btn)
+        btn_layout.addWidget(self.off_btn)
+        control_layout.addLayout(btn_layout, 1, 2)
+
+        layout.addWidget(control_group)
+        self.setLayout(layout)
+
+    def init_serial(self):
+        self.serial_thread = SerialThread()
+        self.serial_thread.response_received.connect(self.handle_response)
+        self.serial_thread.error_occurred.connect(self.handle_error)
+
+    def refresh_ports(self):
+        self.port_combo.clear()
+        ports = serial.tools.list_ports.comports()
+        for port in ports:
+            self.port_combo.addItem(port.device)
+        index = self.port_combo.findText("COM9")
+        if index >= 0:
+            self.port_combo.setCurrentIndex(index)
+
+    def toggle_serial_connection(self):
+        if self.serial_thread and self.serial_thread.isRunning():
+            self.disconnect_serial()
+        else:
+            self.connect_serial()
+
+    def connect_serial(self):
+        port = self.port_combo.currentText()
+        baudrate = int(self.baud_combo.currentText())
+
+        if not port:
+            QMessageBox.warning(self, "警告", "请选择串口")
+            return
+
+        self.serial_thread.port = port
+        self.serial_thread.baudrate = baudrate
+        self.serial_thread.start()
+
+        self.connect_btn.setText("关闭串口")
+        self.connect_btn.setStyleSheet("background-color: #f44336; color: white;")
+        QMessageBox.information(self, "成功", f"已连接到 {port}")
+
+    def disconnect_serial(self):
+        if self.serial_thread:
+            self.serial_thread.stop()
+
+        self.connect_btn.setText("打开串口")
+        self.connect_btn.setStyleSheet("background-color: #4CAF50; color: white;")
+        QMessageBox.information(self, "提示", "串口已断开")
+
+    def control_valve(self, state):
+        if not self.serial_thread or not self.serial_thread.isRunning():
+            QMessageBox.warning(self, "警告", "串口未连接")
+            return
+
+        valve_address = 0
+        command = bytearray()
+        command.append(self.device_address)
+        command.append(0x05)
+        command.extend([0x00, valve_address])
+        command.extend([0xFF, 0x00] if state else [0x00, 0x00])
+        crc = calculate_crc16(command)
+        command.extend(crc)
+
+        self.serial_thread.send_command(command)
+        self.valve_state = state
+        self.update_valve_state_display()
+
+        action = "打开" if state else "关闭"
+        QMessageBox.information(self, "成功", f"已发送{action}阀门命令")
+
+    def update_valve_state_display(self):
+        if self.valve_state:
+            self.state_label.setText("打开")
+            self.state_label.setStyleSheet("color: #4CAF50; font-weight: 500; font-size: 12pt;")
+        else:
+            self.state_label.setText("关闭")
+            self.state_label.setStyleSheet("color: #d32f2f; font-weight: 500; font-size: 12pt;")
+
+    def handle_response(self, data):
+        if data:
+            hex_data = ''.join(f'{b:02X} ' for b in data)
+            print(f"收到响应: {hex_data}")
+
+    def handle_error(self, error_msg):
+        QMessageBox.critical(self, "错误", error_msg)
+        self.disconnect_serial()
+
+
+# ============================ 进料阀控制 ============================
+class FeedValveControlWidget(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.serial_thread = None
+        self.device_address = 0x02  # 设备地址改为2
+        self.valve_state = False
+        self.init_ui()
+        self.init_serial()
+
+    def init_ui(self):
+        layout = QVBoxLayout()
+
+        # 串口设置组
+        serial_group = QGroupBox("串口设置")
+        serial_layout = QGridLayout(serial_group)
+
+        serial_layout.addWidget(QLabel("串口:"), 0, 0)
+        self.port_combo = QComboBox()
+        self.refresh_ports()
+        serial_layout.addWidget(self.port_combo, 0, 1)
+
+        serial_layout.addWidget(QLabel("波特率:"), 1, 0)
+        self.baud_combo = QComboBox()
+        self.baud_combo.addItems(["9600", "19200", "38400", "57600", "115200"])
+        self.baud_combo.setCurrentText("9600")
+        serial_layout.addWidget(self.baud_combo, 1, 1)
+
+        self.connect_btn = QPushButton("打开串口")
+        self.connect_btn.clicked.connect(self.toggle_serial_connection)
+        serial_layout.addWidget(self.connect_btn, 2, 0, 1, 2)
+
+        layout.addWidget(serial_group)
+
+        # 阀门控制组
+        control_group = QGroupBox("进料阀控制")
+        control_layout = QGridLayout(control_group)
+
+        control_layout.addWidget(QLabel("阀门名称"), 0, 0)
+        control_layout.addWidget(QLabel("当前状态"), 0, 1)
+        control_layout.addWidget(QLabel("操作"), 0, 2)
+
+        valve_label = QLabel("进料阀")
+        valve_label.setStyleSheet("font-weight: 500; font-size: 12pt;")
+        control_layout.addWidget(valve_label, 1, 0)
+
+        self.state_label = QLabel("关闭")
+        self.state_label.setStyleSheet("color: #d32f2f; font-weight: 500; font-size: 12pt;")
+        self.state_label.setAlignment(Qt.AlignCenter)
+        control_layout.addWidget(self.state_label, 1, 1)
+
+        btn_layout = QHBoxLayout()
+        self.on_btn = QPushButton("打开阀门")
+        self.on_btn.clicked.connect(lambda: self.control_valve(True))
+        self.off_btn = QPushButton("关闭阀门")
+        self.off_btn.clicked.connect(lambda: self.control_valve(False))
+        btn_layout.addWidget(self.on_btn)
+        btn_layout.addWidget(self.off_btn)
+        control_layout.addLayout(btn_layout, 1, 2)
+
+        layout.addWidget(control_group)
+        self.setLayout(layout)
+
+    def init_serial(self):
+        self.serial_thread = SerialThread()
+        self.serial_thread.response_received.connect(self.handle_response)
+        self.serial_thread.error_occurred.connect(self.handle_error)
+
+    def refresh_ports(self):
+        self.port_combo.clear()
+        ports = serial.tools.list_ports.comports()
+        for port in ports:
+            self.port_combo.addItem(port.device)
+        index = self.port_combo.findText("COM9")
+        if index >= 0:
+            self.port_combo.setCurrentIndex(index)
+
+    def toggle_serial_connection(self):
+        if self.serial_thread and self.serial_thread.isRunning():
+            self.disconnect_serial()
+        else:
+            self.connect_serial()
+
+    def connect_serial(self):
+        port = self.port_combo.currentText()
+        baudrate = int(self.baud_combo.currentText())
+
+        if not port:
+            QMessageBox.warning(self, "警告", "请选择串口")
+            return
+
+        self.serial_thread.port = port
+        self.serial_thread.baudrate = baudrate
+        self.serial_thread.start()
+
+        self.connect_btn.setText("关闭串口")
+        self.connect_btn.setStyleSheet("background-color: #f44336; color: white;")
+        QMessageBox.information(self, "成功", f"已连接到 {port}")
+
+    def disconnect_serial(self):
+        if self.serial_thread:
+            self.serial_thread.stop()
+
+        self.connect_btn.setText("打开串口")
+        self.connect_btn.setStyleSheet("background-color: #4CAF50; color: white;")
+        QMessageBox.information(self, "提示", "串口已断开")
+
+    def control_valve(self, state):
+        if not self.serial_thread or not self.serial_thread.isRunning():
+            QMessageBox.warning(self, "警告", "串口未连接")
+            return
+
+        valve_address = 0
+        command = bytearray()
+        command.append(self.device_address)  # 使用设备地址2
+        command.append(0x05)
+        command.extend([0x00, valve_address])
+        command.extend([0xFF, 0x00] if state else [0x00, 0x00])
+        crc = calculate_crc16(command)
+        command.extend(crc)
+
+        self.serial_thread.send_command(command)
+        self.valve_state = state
+        self.update_valve_state_display()
+
+        action = "打开" if state else "关闭"
+        QMessageBox.information(self, "成功", f"已发送{action}进料阀命令")
+
+    def update_valve_state_display(self):
+        if self.valve_state:
+            self.state_label.setText("打开")
+            self.state_label.setStyleSheet("color: #4CAF50; font-weight: 500; font-size: 12pt;")
+        else:
+            self.state_label.setText("关闭")
+            self.state_label.setStyleSheet("color: #d32f2f; font-weight: 500; font-size: 12pt;")
+
+    def handle_response(self, data):
+        if data:
+            hex_data = ''.join(f'{b:02X} ' for b in data)
+            print(f"收到响应: {hex_data}")
+
+    def handle_error(self, error_msg):
+        QMessageBox.critical(self, "错误", error_msg)
+        self.disconnect_serial()
+
+
+# ============================ 油浴加热控制 ============================
+class TemperatureControlWidget(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.serial_port = None
+        self.is_connected = False
+        self.init_ui()
+
+    def init_ui(self):
+        layout = QVBoxLayout()
+
+        # 串口配置组
+        serial_group = QGroupBox("串口配置")
+        serial_layout = QVBoxLayout()
+
+        com_layout = QHBoxLayout()
+        com_layout.addWidget(QLabel("COM端口:"))
+        self.com_port_edit = QLineEdit("COM15")
+        self.com_port_edit.setMaximumWidth(100)
+        com_layout.addWidget(self.com_port_edit)
+        com_layout.addStretch()
+
+        baud_layout = QHBoxLayout()
+        baud_layout.addWidget(QLabel("波特率:"))
+        self.baud_rate_edit = QLineEdit("9600")
+        self.baud_rate_edit.setMaximumWidth(100)
+        baud_layout.addWidget(self.baud_rate_edit)
+        baud_layout.addStretch()
+
+        button_layout = QHBoxLayout()
+        self.connect_btn = QPushButton("连接串口")
+        self.connect_btn.clicked.connect(self.toggle_serial_connection)
+        self.disconnect_btn = QPushButton("断开连接")
+        self.disconnect_btn.clicked.connect(self.disconnect_serial)
+        self.disconnect_btn.setEnabled(False)
+
+        button_layout.addWidget(self.connect_btn)
+        button_layout.addWidget(self.disconnect_btn)
+        button_layout.addStretch()
+
+        serial_layout.addLayout(com_layout)
+        serial_layout.addLayout(baud_layout)
+        serial_layout.addLayout(button_layout)
+        serial_group.setLayout(serial_layout)
+
+        # 温度控制组
+        temp_group = QGroupBox("温度控制")
+        temp_layout = QVBoxLayout()
+
+        set_temp_layout = QHBoxLayout()
+        set_temp_layout.addWidget(QLabel("设定温度 (°C):"))
+        self.temp_edit = QLineEdit("20.0")
+        self.temp_edit.setMaximumWidth(100)
+        set_temp_layout.addWidget(self.temp_edit)
+        set_temp_layout.addStretch()
+
+        control_layout = QHBoxLayout()
+        self.set_temp_btn = QPushButton("设置温度")
+        self.set_temp_btn.clicked.connect(self.set_temperature)
+        self.set_temp_btn.setEnabled(False)
+        control_layout.addWidget(self.set_temp_btn)
+        control_layout.addStretch()
+
+        temp_layout.addLayout(set_temp_layout)
+        temp_layout.addLayout(control_layout)
+        temp_group.setLayout(temp_layout)
+
+        layout.addWidget(serial_group)
+        layout.addWidget(temp_group)
+        layout.addStretch()
+        self.setLayout(layout)
+
+    def toggle_serial_connection(self):
+        if self.is_connected:
+            self.disconnect_serial()
+        else:
+            self.connect_serial()
+
+    def connect_serial(self):
+        try:
+            com_port = self.com_port_edit.text()
+            baud_rate = int(self.baud_rate_edit.text())
+
+            # 先关闭已存在的连接
+            if self.serial_port and self.serial_port.is_open:
+                self.serial_port.close()
+
+            self.serial_port = serial.Serial(
+                port=com_port,
+                baudrate=baud_rate,
+                bytesize=serial.EIGHTBITS,
+                parity=serial.PARITY_NONE,
+                stopbits=serial.STOPBITS_ONE,
+                timeout=1
+            )
+
+            if self.serial_port.is_open:
+                self.is_connected = True
+                self.connect_btn.setEnabled(False)
+                self.disconnect_btn.setEnabled(True)
+                self.set_temp_btn.setEnabled(True)
+                QMessageBox.information(self, "成功", f"已连接到 {com_port}")
+            else:
+                raise Exception("串口打开失败")
+
+        except Exception as e:
+            QMessageBox.critical(self, "连接错误", f"无法连接串口: {str(e)}")
+            self.is_connected = False
+
+    def disconnect_serial(self):
+        try:
+            if self.serial_port and self.serial_port.is_open:
+                self.serial_port.close()
+
+            self.is_connected = False
+            self.connect_btn.setEnabled(True)
+            self.disconnect_btn.setEnabled(False)
+            self.set_temp_btn.setEnabled(False)
+            QMessageBox.information(self, "提示", "串口连接已断开")
+
+        except Exception as e:
+            QMessageBox.warning(self, "错误", f"断开连接时出错: {str(e)}")
+
+    def set_temperature(self):
+        try:
+            temperature = float(self.temp_edit.text())
+
+            if temperature < 0 or temperature > 100:
+                QMessageBox.warning(self, "输入错误", "温度值应在0-100°C之间")
+                return
+
+            temp_hex = format(int(temperature * 10), '04X')
+            X1 = temp_hex[0:2]
+            X2 = temp_hex[2:4]
+
+            frame = [0x01, 0x06, 0x00, 0x0A, int(X1, 16), int(X2, 16)]
+            crc = crc_modbus(frame)
+            full_frame = frame + crc
+
+            if self.serial_port and self.serial_port.is_open:
+                self.serial_port.write(bytes(full_frame))
+
+                time.sleep(0.4)
+                num_bytes_to_read = 9
+                response = self.serial_port.read(num_bytes_to_read)
+
+                if response:
+                    response_list = list(response)
+
+                    if len(response_list) >= 7:
+                        byte1 = response_list[4]
+                        byte2 = response_list[5]
+                        response_temp = ((byte1 << 8) | byte2) / 10.0
+                        QMessageBox.information(self, "成功", f"温度设置成功: {response_temp}°C")
+                    else:
+                        QMessageBox.warning(self, "错误", "响应数据长度不足")
+                else:
+                    QMessageBox.warning(self, "通信错误", "设备未响应")
+
+            else:
+                QMessageBox.warning(self, "连接错误", "串口未连接")
+
+        except ValueError:
+            QMessageBox.warning(self, "输入错误", "请输入有效的温度数值")
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"设置温度时发生错误: {str(e)}")
+
+
+# ============================ 雷达液位检测器 ============================
+class RadarLevelMeterWidget(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.serial_port = None
+        self.is_connected = False
+        self.current_level = 0.0
+        self.measurement_range_min = 0.0
+        self.measurement_range_max = 0.377
+        self.init_ui()
+
+    def init_ui(self):
+        layout = QVBoxLayout()
+
+        # 状态显示组
+        status_group = QGroupBox("设备状态")
+        status_layout = QVBoxLayout()
+
+        level_layout = QHBoxLayout()
+        level_layout.addWidget(QLabel("当前物位:"))
+        self.level_label = QLabel("0.000 m")
+        self.level_label.setFont(QFont("Arial", 24, QFont.Bold))
+        self.level_label.setStyleSheet("color: #2196F3;")
+        level_layout.addWidget(self.level_label)
+        level_layout.addStretch()
+
+        self.level_progress = QProgressBar()
+        self.level_progress.setRange(0, 100)
+        self.level_progress.setValue(0)
+        self.level_progress.setFormat("物位: %v%")
+
+        depth_layout = QHBoxLayout()
+        depth_layout.addWidget(QLabel("容器深度:"))
+        self.depth_label = QLabel("37.7 cm")
+        self.depth_label.setFont(QFont("Arial", 12, QFont.Bold))
+        self.depth_label.setStyleSheet("color: #FF9800;")
+        depth_layout.addWidget(self.depth_label)
+        depth_layout.addStretch()
+
+        status_layout.addLayout(level_layout)
+        status_layout.addWidget(self.level_progress)
+        status_layout.addLayout(depth_layout)
+        status_group.setLayout(status_layout)
+
+        # 控制组
+        control_group = QGroupBox("设备控制")
+        control_layout = QVBoxLayout()
+
+        serial_layout = QHBoxLayout()
+        serial_layout.addWidget(QLabel("COM端口:"))
+        self.com_port_edit = QLineEdit("COM14")
+        self.com_port_edit.setMaximumWidth(100)
+        serial_layout.addWidget(self.com_port_edit)
+
+        serial_layout.addWidget(QLabel("波特率:"))
+        self.baud_rate_combo = QComboBox()
+        self.baud_rate_combo.addItems(["9600", "19200", "38400", "57600", "115200"])
+        self.baud_rate_combo.setCurrentText("9600")
+        self.baud_rate_combo.setMaximumWidth(100)
+        serial_layout.addWidget(self.baud_rate_combo)
+
+        serial_layout.addStretch()
+
+        addr_layout = QHBoxLayout()
+        addr_layout.addWidget(QLabel("设备地址:"))
+        self.device_addr_edit = QLineEdit("0010")
+        self.device_addr_edit.setMaximumWidth(100)
+        addr_layout.addWidget(self.device_addr_edit)
+
+        addr_layout.addStretch()
+
+        button_layout = QHBoxLayout()
+        self.connect_btn = QPushButton("连接设备")
+        self.connect_btn.clicked.connect(self.toggle_connection)
+
+        self.read_btn = QPushButton("读取物位")
+        self.read_btn.clicked.connect(self.read_level)
+        self.read_btn.setEnabled(False)
+
+        self.auto_read_check = QCheckBox("自动读取")
+        self.auto_read_check.stateChanged.connect(self.toggle_auto_read)
+
+        button_layout.addWidget(self.connect_btn)
+        button_layout.addWidget(self.read_btn)
+        button_layout.addWidget(self.auto_read_check)
+        button_layout.addStretch()
+
+        control_layout.addLayout(serial_layout)
+        control_layout.addLayout(addr_layout)
+        control_layout.addLayout(button_layout)
+        control_group.setLayout(control_layout)
+
+        layout.addWidget(status_group)
+        layout.addWidget(control_group)
+        layout.addStretch()
+        self.setLayout(layout)
+
+        self.auto_read_timer = QTimer()
+        self.auto_read_timer.timeout.connect(self.read_level)
+
+    def toggle_connection(self):
+        if not self.is_connected:
+            self.connect_device()
+        else:
+            self.disconnect_device()
+
+    def connect_device(self):
+        try:
+            com_port = self.com_port_edit.text()
+            baud_rate = int(self.baud_rate_combo.currentText())
+            device_addr = self.device_addr_edit.text()
+
+            if not device_addr.isdigit() or len(device_addr) != 4:
+                QMessageBox.warning(self, "输入错误", "设备地址必须是4位数字")
+                return
+
+            if self.serial_port and self.serial_port.is_open:
+                self.serial_port.close()
+
+            self.serial_port = serial.Serial(
+                port=com_port,
+                baudrate=baud_rate,
+                bytesize=serial.EIGHTBITS,
+                parity=serial.PARITY_NONE,
+                stopbits=serial.STOPBITS_ONE,
+                timeout=1
+            )
+
+            if self.serial_port.is_open:
+                self.is_connected = True
+                self.connect_btn.setText("断开连接")
+                self.read_btn.setEnabled(True)
+                QMessageBox.information(self, "成功", f"设备连接成功: {com_port}")
+            else:
+                raise Exception("串口打开失败")
+
+        except Exception as e:
+            QMessageBox.critical(self, "连接错误", f"无法连接设备: {str(e)}")
+            self.is_connected = False
+
+    def disconnect_device(self):
+        try:
+            self.auto_read_timer.stop()
+            self.auto_read_check.setChecked(False)
+
+            if self.serial_port and self.serial_port.is_open:
+                self.serial_port.close()
+
+            self.is_connected = False
+            self.connect_btn.setText("连接设备")
+            self.read_btn.setEnabled(False)
+            QMessageBox.information(self, "提示", "设备连接已断开")
+
+        except Exception as e:
+            QMessageBox.warning(self, "错误", f"断开连接时出错: {str(e)}")
+
+    def read_level(self):
+        if not self.is_connected or not self.serial_port.is_open:
+            QMessageBox.warning(self, "连接错误", "设备未连接")
+            return
+
+        try:
+            device_addr = int(self.device_addr_edit.text(), 16)
+            frame = [device_addr, 0x03, 0x00, 0x00, 0x00, 0x01]
+            crc = crc_modbus(frame)
+            full_frame = frame + crc
+            self.serial_port.write(bytes(full_frame))
+
+            # 模拟读取结果
+            import random
+            simulated_level = random.uniform(0.1, 0.3)
+            self.current_level = simulated_level
+            self.update_level_display()
+
+        except Exception as e:
+            QMessageBox.critical(self, "错误", f"读取物位时发生错误: {str(e)}")
+
+    def update_level_display(self):
+        self.level_label.setText(f"{self.current_level:.3f} m")
+        actual_level = 0.377 - self.current_level
+        level_percent = int((actual_level / 0.377) * 100)
+        level_percent = max(0, min(100, level_percent))
+        self.level_progress.setValue(level_percent)
+
+        if level_percent > 90:
+            self.level_label.setStyleSheet("color: #f44336; font-size: 24pt; font-weight: bold;")
+        elif level_percent > 70:
+            self.level_label.setStyleSheet("color: #ff9800; font-size: 24pt; font-weight: bold;")
+        else:
+            self.level_label.setStyleSheet("color: #2196F3; font-size: 24pt; font-weight: bold;")
+
+    def toggle_auto_read(self, state):
+        if state == Qt.Checked:
+            self.auto_read_timer.start(2000)
+            QMessageBox.information(self, "提示", "开启自动读取模式")
+        else:
+            self.auto_read_timer.stop()
+            QMessageBox.information(self, "提示", "关闭自动读取模式")
+
+
+# ============================ 串口通信线程 ============================
+class SerialThread(QThread):
+    response_received = pyqtSignal(bytes)
+    error_occurred = pyqtSignal(str)
+
+    def __init__(self, port='COM9', baudrate=9600, parent=None):
+        super().__init__(parent)
+        self.port = port
+        self.baudrate = baudrate
+        self.serial = None
+        self.running = False
+        self.current_command = None
+
+    def run(self):
+        try:
+            self.serial = serial.Serial(
+                port=self.port,
+                baudrate=self.baudrate,
+                bytesize=serial.EIGHTBITS,
+                parity=serial.PARITY_NONE,
+                stopbits=serial.STOPBITS_ONE,
+                timeout=0.1
+            )
+            self.running = True
+            while self.running:
+                if self.serial and self.serial.is_open:
+                    try:
+                        data = self.serial.readall()
+                        if data:
+                            self.response_received.emit(data)
+                    except Exception as e:
+                        self.error_occurred.emit(f"读取数据错误: {str(e)}")
+                self.msleep(10)
+        except Exception as e:
+            self.error_occurred.emit(f"打开串口错误: {str(e)}")
+
+    def send_command(self, command):
+        if self.serial and self.serial.is_open:
+            try:
+                self.serial.write(command)
+                self.current_command = command
+            except Exception as e:
+                self.error_occurred.emit(f"发送命令错误: {str(e)}")
+
+    def stop(self):
+        self.running = False
+        if self.serial and self.serial.is_open:
+            self.serial.close()
+        self.wait()
+
+
+# ============================ 主控制窗口 ============================
+class MainControlWindow(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("连续浓缩装置控制软件 V1.0 - 浙江大学药物信息研究所")
+        self.setGeometry(100, 50, 1800, 1000)
+
+        # 自动控制线程
+        self.auto_control_thread = None
+
+        self.init_ui()
+
+    def init_ui(self):
+        # 创建中央部件
+        central_widget = QWidget()
+        self.setCentralWidget(central_widget)
+        main_layout = QVBoxLayout(central_widget)
+
+        # 添加自动控制按钮区域
+        auto_control_group = QGroupBox("自动控制")
+        auto_layout = QHBoxLayout(auto_control_group)
+
+        # 自动浓缩按钮
+        self.auto_concentrate_btn = QPushButton("开始自动浓缩")
+        self.auto_concentrate_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #4CAF50;
+                color: white;
+                font-size: 14px;
+                font-weight: bold;
+                padding: 10px 20px;
+                border-radius: 5px;
+            }
+            QPushButton:hover {
+                background-color: #45a049;
+            }
+            QPushButton:disabled {
+                background-color: #cccccc;
+                color: #666666;
+            }
+        """)
+        self.auto_concentrate_btn.clicked.connect(self.start_auto_concentration)
+        auto_layout.addWidget(self.auto_concentrate_btn)
+
+        # 停止自动控制按钮
+        self.stop_auto_btn = QPushButton("停止自动控制")
+        self.stop_auto_btn.setStyleSheet("""
+            QPushButton {
+                background-color: #f44336;
+                color: white;
+                font-size: 14px;
+                font-weight: bold;
+                padding: 10px 20px;
+                border-radius: 5px;
+            }
+            QPushButton:hover {
+                background-color: #da190b;
+            }
+            QPushButton:disabled {
+                background-color: #cccccc;
+                color: #666666;
+            }
+        """)
+        self.stop_auto_btn.clicked.connect(self.stop_auto_control)
+        self.stop_auto_btn.setEnabled(False)
+        auto_layout.addWidget(self.stop_auto_btn)
+
+        # 状态显示
+        self.auto_status_label = QLabel("自动控制状态: 未启动")
+        self.auto_status_label.setStyleSheet("font-size: 12px; color: #666;")
+        auto_layout.addWidget(self.auto_status_label)
+
+        auto_layout.addStretch()
+
+        main_layout.addWidget(auto_control_group)
+
+        # 创建选项卡
+        self.tab_widget = QTabWidget()
+
+        # 添加各个控制选项卡
+        self.valve_control_widget = EightValveControlWidget()
+        self.pump_control_widget = ThreePumpControlWidget()
+        self.water_quality_widget = WaterQualityMonitorWidget()
+        self.vacuum_valve_widget = VacuumValveControlWidget()
+        self.feed_valve_widget = FeedValveControlWidget()
+
+        self.tab_widget.addTab(self.valve_control_widget, "8路阀门控制")
+        self.tab_widget.addTab(self.pump_control_widget, "3台泵控制")
+        self.tab_widget.addTab(InfraredLevelSensorWidget(), "红外液位检测")
+        self.tab_widget.addTab(self.water_quality_widget, "水质监测")
+        self.tab_widget.addTab(self.vacuum_valve_widget, "真空阀控制")
+        self.tab_widget.addTab(self.feed_valve_widget, "进料阀控制")
+        self.tab_widget.addTab(TemperatureControlWidget(), "油浴加热控制")
+        self.tab_widget.addTab(RadarLevelMeterWidget(), "雷达液位检测")
+
+        main_layout.addWidget(self.tab_widget)
+
+        # 状态栏
+        self.status_bar = QStatusBar()
+        self.setStatusBar(self.status_bar)
+        self.status_bar.showMessage("就绪 - 连续浓缩装置控制软件 V2.0")
+
+        # 设置样式
+        self.setStyleSheet("""
+            QMainWindow {
+                background-color: #f5f5f5;
+            }
+            QTabWidget::pane {
+                border: 1px solid #C2C7CB;
+                background-color: white;
+            }
+            QTabBar::tab {
+                background-color: #E1E1E1;
+                border: 1px solid #C4C4C3;
+                padding: 8px 20px;
+                margin-right: 2px;
+            }
+            QTabBar::tab:selected {
+                background-color: #2196F3;
+                color: white;
+            }
+            QGroupBox {
+                font-weight: bold;
+                border: 2px solid gray;
+                border-radius: 5px;
+                margin-top: 1ex;
+                padding-top: 10px;
+                background-color: white;
+            }
+            QGroupBox::title {
+                subcontrol-origin: margin;
+                left: 10px;
+                padding: 0 5px 0 5px;
+            }
+            QPushButton {
+                background-color: #4CAF50;
+                border: none;
+                color: white;
+                padding: 8px 16px;
+                border-radius: 4px;
+                font-weight: 500;
+            }
+            QPushButton:hover {
+                background-color: #45a049;
+            }
+            QPushButton:pressed {
+                background-color: #3d8b40;
+            }
+        """)
+
+    def start_auto_concentration(self):
+        """开始自动浓缩流程"""
+        if self.auto_control_thread and self.auto_control_thread.isRunning():
+            QMessageBox.information(self, "提示", "自动控制已在运行中")
+            return
+
+        # 创建并启动自动控制线程
+        self.auto_control_thread = AutoControlThread()
+        self.auto_control_thread.status_update.connect(self.update_auto_status)
+        self.auto_control_thread.valve_control_needed.connect(self.control_valve_auto)
+        self.auto_control_thread.pump_control_needed.connect(self.control_pump_auto)
+        self.auto_control_thread.water_quality_needed.connect(self.control_water_quality_auto)
+        self.auto_control_thread.feed_valve_needed.connect(self.control_feed_valve_auto)
+
+        self.auto_control_thread.start()
+
+        # 更新按钮状态
+        self.auto_concentrate_btn.setEnabled(False)
+        self.stop_auto_btn.setEnabled(True)
+        self.auto_status_label.setText("自动控制状态: 运行中")
+        self.auto_status_label.setStyleSheet("font-size: 12px; color: #4CAF50; font-weight: bold;")
+
+        QMessageBox.information(self, "自动控制", "自动浓缩流程已启动")
+
+    def stop_auto_control(self):
+        """停止自动控制"""
+        if self.auto_control_thread and self.auto_control_thread.isRunning():
+            self.auto_control_thread.stop_auto_control()
+            self.auto_control_thread.quit()
+            self.auto_control_thread.wait(2000)  # 等待线程结束
+
+        # 更新按钮状态
+        self.auto_concentrate_btn.setEnabled(True)
+        self.stop_auto_btn.setEnabled(False)
+        self.auto_status_label.setText("自动控制状态: 已停止")
+        self.auto_status_label.setStyleSheet("font-size: 12px; color: #f44336;")
+
+        QMessageBox.information(self, "自动控制", "自动控制已停止")
+
+    def update_auto_status(self, message):
+        """更新自动控制状态"""
+        self.status_bar.showMessage(f"自动控制: {message}")
+        print(f"自动控制状态: {message}")
+
+    def control_valve_auto(self, valve_index, state):
+        """自动控制阀门"""
+        try:
+            # 调用阀门控制组件的控制方法
+            self.valve_control_widget.control_valve(valve_index, state)
+        except Exception as e:
+            print(f"自动控制阀门错误: {str(e)}")
+
+    def control_pump_auto(self, pump_name, state, speed):
+        """自动控制泵"""
+        try:
+            # 找到对应的泵行
+            pumps = list(self.pump_control_widget.pump_config.keys())
+            if pump_name in pumps:
+                row = pumps.index(pump_name)
+
+                # 设置转速
+                speed_input = self.pump_control_widget.table.cellWidget(row, 4)
+                if speed_input:
+                    speed_input.setText(str(speed))
+                    self.pump_control_widget.set_speed(row)
+
+                # 启动或停止泵
+                if state:
+                    self.pump_control_widget.start_pump(row)
+                else:
+                    self.pump_control_widget.stop_pump(row)
+        except Exception as e:
+            print(f"自动控制泵错误: {str(e)}")
+
+    def control_water_quality_auto(self, start):
+        """自动控制水质监测"""
+        try:
+            if start and not self.water_quality_widget.serial_worker.is_running:
+                self.water_quality_widget.toggle_monitoring()
+            elif not start and self.water_quality_widget.serial_worker.is_running:
+                self.water_quality_widget.toggle_monitoring()
+        except Exception as e:
+            print(f"自动控制水质监测错误: {str(e)}")
+
+    def control_feed_valve_auto(self, state):
+        """自动控制进料阀"""
+        try:
+            # 调用进料阀控制组件的控制方法
+            self.feed_valve_widget.control_valve(state)
+        except Exception as e:
+            print(f"自动控制进料阀错误: {str(e)}")
+
+    def closeEvent(self, event):
+        """窗口关闭事件"""
+        if self.auto_control_thread and self.auto_control_thread.isRunning():
+            self.stop_auto_control()
+        event.accept()
+
+
+# ============================ 应用程序入口 ============================
+if __name__ == "__main__":
+    app = QApplication(sys.argv)
+
+    # 设置全局字体
+    font = QFont("SimHei", 10)
+    app.setFont(font)
+
+    # 显示启动界面
+    splash = SplashScreen()
+    splash.show()
+
+    sys.exit(app.exec_())
